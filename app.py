@@ -1,6 +1,3 @@
-
-from pathlib import Path
-
 import pandas as pd
 import streamlit as st
 
@@ -15,18 +12,19 @@ st.set_page_config(
 )
 
 
-
 @st.cache_data
 def load_movies():
     return pd.read_csv("movie_catalog.csv")
 
+
 @st.cache_data
-def load_popularity():
-    return movies.set_index("movieId")["rating_count"]
+def load_popularity(df):
+    return df.set_index("movieId")["rating_count"]
 
 
 movies = load_movies()
-popularity = load_popularity()
+popularity = load_popularity(movies)
+title_map = movies.set_index("movieId")["title"].to_dict()
 
 # Initialize persistent state
 defaults = {
@@ -53,27 +51,30 @@ def go_to_step(step):
 
 # Header
 st.title("🎬 Movie Recommender")
-st.caption("Deployment test v1")
 st.caption("Discover your next favorite movie.")
 
-# Progress navigation
+# Interactive Progress Navigation
 step_labels = ["01 Genres", "02 Movies", "03 For You"]
 step_columns = st.columns(3, gap="small")
 
 for i, label in enumerate(step_labels, start=1):
     with step_columns[i - 1]:
-        is_current = (
-            i == st.session_state.current_step
+        is_current = (i == st.session_state.current_step)
+        can_navigate = (
+            i == 1
+            or (i == 2 and bool(st.session_state.saved_genres))
+            or (i == 3 and st.session_state.recommendations is not None)
         )
 
-        st.button(
+        if st.button(
             label,
             type="primary" if is_current else "secondary",
-            disabled=not is_current,
+            disabled=not can_navigate,
             use_container_width=True,
             key=f"step_indicator_{i}"
-        )
-
+        ):
+            if not is_current:
+                go_to_step(i)
 
 st.divider()
 
@@ -95,7 +96,6 @@ if st.session_state.current_step == 1:
     })
 
     genre_columns = st.columns(4, gap="small")
-
     selected_genres = []
 
     for i, genre in enumerate(all_genres):
@@ -133,9 +133,34 @@ elif st.session_state.current_step == 2:
 
     st.header("Which movies have you enjoyed?")
     st.caption(
-        "Choose movies you have watched and liked. "
+        "Search by title or browse popular picks below. "
         "No ratings needed."
     )
+
+    # Quick-search bar across the entire catalog
+    all_movie_ids = movies["movieId"].astype(int).tolist()
+    valid_current_ids = [
+        mid for mid in st.session_state.favorite_ids if mid in title_map
+    ]
+
+    searched_ids = st.multiselect(
+        "Quick-search any movie by title",
+        options=all_movie_ids,
+        default=valid_current_ids,
+        format_func=lambda mid: title_map.get(mid, str(mid)),
+        placeholder="Type a movie title (e.g., The Matrix, Toy Story)..."
+    )
+
+    # Sync search box changes into favorite_ids and visible card checkboxes
+    if set(searched_ids) != set(st.session_state.favorite_ids):
+        st.session_state.favorite_ids = list(dict.fromkeys(searched_ids))
+        for mid in all_movie_ids:
+            cb_key = f"favorite_{mid}"
+            if cb_key in st.session_state:
+                st.session_state[cb_key] = mid in st.session_state.favorite_ids
+        st.rerun()
+
+    st.divider()
 
     selected_genres = set(st.session_state.saved_genres)
 
@@ -159,7 +184,8 @@ elif st.session_state.current_step == 2:
     )
 
     st.caption(
-        f"{len(filtered_movies)} movies available."
+        f"Showing top {min(st.session_state.movie_show_count, len(filtered_movies))} "
+        f"of {len(filtered_movies)} movies in your selected genres."
     )
 
     visible_movies = filtered_movies.head(
@@ -178,11 +204,9 @@ elif st.session_state.current_step == 2:
         visible_ids.add(mid)
 
         key = f"favorite_{mid}"
-
-        if key not in st.session_state:
-            st.session_state[key] = (
-                mid in st.session_state.favorite_ids
-            )
+        st.session_state[key] = (
+            mid in st.session_state.favorite_ids
+        )
 
         with columns[i % 2]:
             with st.container(border=True):
@@ -222,11 +246,15 @@ elif st.session_state.current_step == 2:
         if mid not in visible_ids
     ]
 
-    st.session_state.favorite_ids = list(
+    updated_favorites = list(
         dict.fromkeys(
             previously_selected + chosen_visible
         )
     )
+
+    if updated_favorites != st.session_state.favorite_ids:
+        st.session_state.favorite_ids = updated_favorites
+        st.rerun()
 
     st.write(
         f"**{len(st.session_state.favorite_ids)} "
@@ -287,8 +315,8 @@ elif st.session_state.current_step == 3:
 
     st.header("Recommended For You")
     st.caption(
-        "Rate your recommendations and refine "
-        "your results."
+        "Tap a quick reaction on any movie, then click "
+        "Refine Recommendations."
     )
 
     recommendations = st.session_state.recommendations
@@ -299,14 +327,13 @@ elif st.session_state.current_step == 3:
             go_to_step(2)
 
     else:
-
-        feedback_options = [
-            "No feedback",
-            "Like",
-            "Dislike",
-            "Not Seen",
-            "Want to Watch"
-        ]
+        pill_to_status = {
+            "👍 Like": "Like",
+            "👎 Dislike": "Dislike",
+            "📌 Watchlist": "Want to Watch",
+            "🙈 Not Seen": "Not Seen"
+        }
+        status_to_pill = {v: k for k, v in pill_to_status.items()}
 
         columns = st.columns(2, gap="small")
 
@@ -315,14 +342,12 @@ elif st.session_state.current_step == 3:
             start=1
         ):
             mid = int(movie["movieId"])
-            key = f"feedback_{mid}"
+            key = f"feedback_pill_{mid}"
 
-            previous = st.session_state.feedback.get(
-                mid, "No feedback"
-            )
+            previous = st.session_state.feedback.get(mid)
 
             if key not in st.session_state:
-                st.session_state[key] = previous
+                st.session_state[key] = status_to_pill.get(previous)
 
             with columns[(rank - 1) % 2]:
                 with st.container(border=True):
@@ -359,11 +384,23 @@ elif st.session_state.current_step == 3:
                             f"{movie['hybrid_score']:.3f}"
                         )
 
-                        st.selectbox(
-                            "Your feedback",
-                            options=feedback_options,
-                            key=key
-                        )
+                        if hasattr(st, "pills"):
+                            st.pills(
+                                "Your feedback",
+                                options=list(pill_to_status.keys()),
+                                selection_mode="single",
+                                label_visibility="collapsed",
+                                key=key
+                            )
+                        else:
+                            st.radio(
+                                "Your feedback",
+                                options=list(pill_to_status.keys()),
+                                index=None,
+                                horizontal=True,
+                                label_visibility="collapsed",
+                                key=key
+                            )
 
         st.divider()
 
@@ -382,17 +419,17 @@ elif st.session_state.current_step == 3:
                 # Save current round's feedback
                 for mid in recommendations["movieId"]:
                     mid = int(mid)
-                    choice = st.session_state[
-                        f"feedback_{mid}"
-                    ]
+                    choice = st.session_state.get(
+                        f"feedback_pill_{mid}"
+                    )
 
-                    if choice == "No feedback":
+                    if choice is None:
                         st.session_state.feedback.pop(
                             mid, None
                         )
                     else:
                         st.session_state.feedback[mid] = (
-                            choice
+                            pill_to_status[choice]
                         )
 
                 # Build cumulative preferences
@@ -410,12 +447,18 @@ elif st.session_state.current_step == 3:
                     if choice == "Dislike"
                 ]
 
-                st.session_state.watchlist = [
+                new_watchlist = [
                     mid
                     for mid, choice
                     in st.session_state.feedback.items()
                     if choice == "Want to Watch"
                 ]
+
+                st.session_state.watchlist = list(
+                    dict.fromkeys(
+                        st.session_state.watchlist + new_watchlist
+                    )
+                )
 
                 st.session_state.hidden_movies.update(
                     mid
@@ -447,17 +490,31 @@ elif st.session_state.current_step == 3:
 
                 st.rerun()
 
-        # Watchlist
+        # Interactive Watchlist
         if st.session_state.watchlist:
             with st.expander(
                 f"📌 Watchlist "
-                f"({len(st.session_state.watchlist)})"
+                f"({len(st.session_state.watchlist)})",
+                expanded=True
             ):
-                title_map = movies.set_index(
-                    "movieId"
-                )["title"].to_dict()
+                for mid in list(st.session_state.watchlist):
+                    item_col, remove_col = st.columns([5, 1])
+                    with item_col:
+                        st.write(f"• {title_map.get(mid, str(mid))}")
+                    with remove_col:
+                        if st.button("Remove", key=f"remove_wl_{mid}"):
+                            st.session_state.watchlist.remove(mid)
+                            if st.session_state.feedback.get(mid) == "Want to Watch":
+                                st.session_state.feedback.pop(mid, None)
+                            st.rerun()
 
-                for mid in st.session_state.watchlist:
-                    st.write(title_map.get(
-                        mid, str(mid)
-                    ))
+                watchlist_df = movies[
+                    movies["movieId"].isin(st.session_state.watchlist)
+                ][["movieId", "title", "genres"]]
+
+                st.download_button(
+                    label="⬇️ Download Watchlist (CSV)",
+                    data=watchlist_df.to_csv(index=False),
+                    file_name="movie_watchlist.csv",
+                    mime="text/csv"
+                )
