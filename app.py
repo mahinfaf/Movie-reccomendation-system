@@ -18,7 +18,7 @@ st.set_page_config(
 
 @st.cache_data
 def load_movies():
-    return pd.read_csv("data/deploy/movie_catalog.csv")
+    return pd.read_csv("movie_catalog.csv")
 
 @st.cache_data
 def load_popularity():
